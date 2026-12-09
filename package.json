@@ -1,9 +1,9 @@
 {
   "name": "@absolutejs/a2a",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Production A2A Protocol 1.0 client and server with streaming, durable tasks, push configuration, and Agency enforcement.",
   "type": "module",
-  "license": "MIT",
+  "license": "BUSL-1.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/absolutejs/a2a.git"
