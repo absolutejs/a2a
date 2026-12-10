@@ -24,10 +24,8 @@ test.skipIf(!databaseUrl)(
           status: { state: "TASK_STATE_SUBMITTED" as const, timestamp: now },
         };
         await store.save(task, `owner-${suffix}`, { tenantId });
-        const [shape] = await transaction.execute(
-          expression<{
-            kind: string;
-          }>`select jsonb_typeof(labels) as kind from a2a.tasks where task_id = ${task.id}`,
+        const [shape] = await transaction.execute<{ kind: string }>(
+          expression`select jsonb_typeof(labels) as kind from a2a.tasks where task_id = ${task.id}`,
         );
         expect(shape?.kind).toBe("object");
         expect(
