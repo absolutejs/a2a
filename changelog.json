@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Health watching no longer breaks frozen dependencies: a store passed through Object.freeze threw a TypeError on its first method call once wrapped, because a proxy must return a frozen object's methods unchanged. The watcher now stands on an object that inherits from the dependency"
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.4.2"
+		},
+		{
+			"changes": [
+				{
 					"detail": "`@absolutejs/a2a/health` exports `createA2aHealthChecks` for `@absolutejs/health`. `createA2aHandler` now records how it answered each request, each call to its task and push stores, and each call to the app's own handlers (including streams that break mid-way); `createA2aClient` and `discoverA2aAgent` record calls to remote agents. `a2a_requests` fails when the endpoint answers with internal errors, `a2a_agent` when the app's handlers keep throwing, `a2a_store` when the task or push store fails (missing tables at once), and `a2a_remote` when remote agents can't be reached or answer with internal errors. Protocol errors and Agency approval requests don't count. Messages never name a task, message, caller, tenant or agent URL, and methods the server doesn't know are logged as `other`. `@absolutejs/health` is an optional peer.",
 					"kind": "added",
 					"summary": "Health checks for the endpoint, the agent's handlers, the task store and remote agents",
