@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { SQL } from "bun";
 import { sql as expression } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
-import { createDrizzleA2aTaskStore } from "../src";
+import { a2aPostgresSchemaSql, createDrizzleA2aTaskStore } from "../src";
 
 const databaseUrl = process.env.DATABASE_URL;
 
@@ -14,6 +14,10 @@ test.skipIf(!databaseUrl)(
     const rollback = new Error("expected rollback");
     try {
       await db.transaction(async (transaction) => {
+        // The schema is created inside the transaction, so it rolls back
+        // with the test and the database is left as it was.
+        for (const statement of a2aPostgresSchemaSql().split(";\n"))
+          await transaction.execute(expression.raw(statement));
         const suffix = crypto.randomUUID();
         const now = new Date().toISOString();
         const tenantId = `tenant-${suffix}`;
