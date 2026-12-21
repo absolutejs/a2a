@@ -91,6 +91,28 @@ the Agency `actionId`. After approval, resend the same request with that ID at
 `metadata[ABSOLUTE_AGENCY_EXTENSION].actionId`; Agency re-evaluates policy,
 issues a single-use lease, and records the execution receipt.
 
+## Health checks
+
+`@absolutejs/a2a/health` gives `@absolutejs/health` described checks, all for the team.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createA2aHealthChecks } from "@absolutejs/a2a/health";
+
+const checker = createHealthChecker({ checks: createA2aHealthChecks() });
+```
+
+Nothing to wire. `createA2aHandler` records how it answered each request, each call to its task and push stores, and each call to your own handlers. `createA2aClient` and `discoverA2aAgent` record calls to remote agents. The server turns unexpected errors into JSON-RPC internal errors and logs nothing, so these checks are where those errors show. Messages name methods and outcome kinds only, never a task, message, caller, tenant or agent URL. Methods the server doesn't know are logged as `other`, so callers can't grow the log.
+
+| Check          | Fails when                                                                                                                                |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `a2a_requests` | The endpoint answers with internal errors. Protocol errors (task not found, invalid parameters) and Agency approval requests don't count. |
+| `a2a_agent`    | Your `sendMessage`, streaming, `cancelTask` or extended-card handlers keep throwing, including mid-stream.                                |
+| `a2a_store`    | The task or push-configuration store fails. Missing tables fail at once.                                                                  |
+| `a2a_remote`   | Remote agents can't be reached or answer with internal errors. Their ordinary protocol answers don't count.                               |
+
+A check fails after 3 failures in a row, or when half of 5 or more fail. Refused credentials and missing tables fail at once. Options: `windowMs` (15 min), `failAfter` (3), `graceMs` (2 min), `exclude`, `describe` and `group`. `@absolutejs/health` is an optional peer.
+
 ## Task isolation
 
 Task ownership is always keyed by the authorization result. A caller cannot

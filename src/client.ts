@@ -12,6 +12,7 @@ import {
   type A2aTask,
   type A2aStreamResponse,
 } from "./types";
+import { recordA2aFailure, recordA2aSuccess } from "./healthLog";
 
 export class A2aClientError extends Error {
   constructor(
@@ -22,6 +23,43 @@ export class A2aClientError extends Error {
   ) {
     super(message);
     this.name = "A2aClientError";
+  }
+}
+
+/* A remote agent answering with a JSON-RPC error (task not found, invalid
+ * parameters, approval required) is the agent working; only transport
+ * failures and its internal errors count against it. */
+const remoteFailed = (error: unknown) =>
+  !(error instanceof A2aClientError) ||
+  error.code === undefined ||
+  error.code === -32603;
+
+const recordRemote = async <Result>(
+  key: string,
+  run: () => Promise<Result>,
+): Promise<Result> => {
+  try {
+    const result = await run();
+    recordA2aSuccess("remote", key);
+    return result;
+  } catch (error) {
+    if (remoteFailed(error)) recordA2aFailure("remote", key, error);
+    else recordA2aSuccess("remote", key);
+    throw error;
+  }
+};
+
+async function* recordRemoteStream<Item>(
+  key: string,
+  source: AsyncIterable<Item>,
+): AsyncGenerator<Item> {
+  try {
+    yield* source;
+    recordA2aSuccess("remote", key);
+  } catch (error) {
+    if (remoteFailed(error)) recordA2aFailure("remote", key, error);
+    else recordA2aSuccess("remote", key);
+    throw error;
   }
 }
 
@@ -76,7 +114,18 @@ export const parseA2aAgentCard = (value: unknown): A2aAgentCard => {
   return value as A2aAgentCard;
 };
 
-export const discoverA2aAgent = async (
+export const discoverA2aAgent = (
+  origin: string,
+  options?: {
+    fetch?: A2aFetch;
+    headers?: HeadersInit;
+    maxResponseBytes?: number;
+    timeoutMs?: number;
+  },
+): Promise<A2aAgentCard> =>
+  recordRemote("discover", () => discover(origin, options));
+
+const discover = async (
   origin: string,
   options?: {
     fetch?: A2aFetch;
@@ -150,7 +199,9 @@ export const createA2aClient = ({
     );
   }
   let counter = 0;
-  const call = async <Result>(
+  const call = <Result>(method: string, params: unknown): Promise<Result> =>
+    recordRemote(method, () => callOnce<Result>(method, params));
+  const callOnce = async <Result>(
     method: string,
     params: unknown,
   ): Promise<Result> => {
@@ -230,7 +281,12 @@ export const createA2aClient = ({
     return body.result;
   };
 
-  const stream = async function* <Result>(
+  const stream = <Result>(
+    method: string,
+    params: unknown,
+  ): AsyncGenerator<Result> =>
+    recordRemoteStream(method, streamOnce<Result>(method, params));
+  const streamOnce = async function* <Result>(
     method: string,
     params: unknown,
   ): AsyncGenerator<Result> {
