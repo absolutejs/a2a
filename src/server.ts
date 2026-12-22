@@ -198,19 +198,17 @@ const withAgency = async <Caller, Result>(
   const action =
     integration.actionFor?.(operation, structuredClone(normalized), context) ??
     defaultAction(operation, normalized, context);
-  const key =
-    action.idempotencyKey ??
-    (isRecord(normalized) && isRecord(normalized.message)
-      ? normalized.message.messageId
-      : isRecord(normalized)
-        ? normalized.id
-        : undefined);
+  const key = await integration.businessKey(
+    operation,
+    structuredClone(normalized),
+    context,
+  );
+  if (typeof key !== "string" || !key.trim())
+    throw new Error("Missing host business key");
   const requested = await integration.agency.request({
     ...action,
     actor: context.actor,
-    idempotencyKey: key
-      ? JSON.stringify([context.authorizationKey, operation, key])
-      : undefined,
+    idempotencyKey: JSON.stringify([context.authorizationKey, operation, key]),
     input: {
       owner: context.authorizationKey,
       operation,
@@ -231,6 +229,7 @@ const withAgency = async <Caller, Result>(
   const lease = await integration.agency.issueLease(actionId);
   return (
     await integration.agency.execute({
+      actionId,
       executor: "a2a",
       leaseId: lease.leaseId,
       run,

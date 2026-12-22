@@ -269,6 +269,11 @@ export type A2aRequestContext<Caller> = {
 };
 
 export type A2aAgencyOptions<Caller> = {
+  businessKey: (
+    operation: "SendMessage" | "CancelTask",
+    params: unknown,
+    context: A2aRequestContext<Caller>,
+  ) => string | Promise<string>;
   agency: Agency;
   actionFor?: (
     operation: "SendMessage" | "CancelTask",

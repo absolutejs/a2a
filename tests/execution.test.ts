@@ -65,6 +65,7 @@ test("both send paths honor Agency refusal before calling any handler", async ()
     agentCard: card,
     authorize: () => auth,
     agency: {
+      businessKey: (op, p) => JSON.stringify([op, p]),
       agency: {
         request: async () => {
           checks++;

@@ -1,3 +1,4 @@
+import { createMemoryAgencyResults } from "@absolutejs/agency";
 import { policy, clientPolicy, scope } from "./policy";
 import { describe, expect, test } from "bun:test";
 import {
@@ -45,7 +46,12 @@ const makeHandler = () =>
   createA2aHandler({
     execution: policy,
     agency: {
+      businessKey: (op, p) => JSON.stringify([op, p]),
       agency: createAgency({
+        tenantId: "fixture",
+        policyRevision: () => "v1",
+        authorize: () => true,
+        results: createMemoryAgencyResults(),
         policy: allowAllPolicy(),
         store: createMemoryAgencyStore(),
       }),
@@ -194,6 +200,10 @@ describe("A2A 1.0 server and client", () => {
 
   test("returns an approvable action and resumes that exact action", async () => {
     const agency = createAgency({
+      tenantId: "fixture",
+      policyRevision: () => "v1",
+      authorize: () => true,
+      results: createMemoryAgencyResults(),
       policy: {
         evaluate: ({ approval, now }) =>
           approval
@@ -214,7 +224,7 @@ describe("A2A 1.0 server and client", () => {
     });
     const handler = createA2aHandler({
       execution: policy,
-      agency: { agency },
+      agency: { agency, businessKey: () => "host-resume" },
       agentCard: card,
       authorize: () => ({
         actor: { agentId: "agent", scopes: ["a2a"], userId: "user" },
