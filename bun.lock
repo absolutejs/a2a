@@ -6,6 +6,7 @@
       "name": "@absolutejs/a2a",
       "dependencies": {
         "@absolutejs/manifest": "^0.10.0",
+        "@absolutejs/reliability": "0.2.3",
         "typebox": "^1.4.8",
       },
       "devDependencies": {
@@ -35,6 +36,8 @@
     "@absolutejs/health": ["@absolutejs/health@0.7.0", "", { "dependencies": { "@absolutejs/manifest": "^0.10.0", "typebox": "^1.4.8" }, "peerDependencies": { "elysia": "^2.0.0-rc.0" }, "optionalPeers": ["elysia"] }, "sha512-YwVdvUzld3Yy/pSi0T82/iroqI4n+JIQMqy6LqGJSSyoXIvpJYO0WFZ+MJtJLRzfpLXwDmwi3Bcoh5gQLk7YnQ=="],
 
     "@absolutejs/manifest": ["@absolutejs/manifest@0.10.0", "", { "peerDependencies": { "typebox": ">=1.3.0 <2" }, "bin": { "absolute-manifest": "dist/cli.js" } }, "sha512-aBzi7PPFfEl51DdJfB2XXT5KHBiLlB0KeNHsU68XnfeqZmjOtFdxlcxYjbGep94sDTCgAbapNLCT+D4azDL5Eg=="],
+
+    "@absolutejs/reliability": ["@absolutejs/reliability@0.2.3", "", { "dependencies": { "@absolutejs/manifest": "^0.10.0", "typebox": "^1.4.8" }, "peerDependencies": { "@absolutejs/health": ">=0.6.0 <0.8.0" }, "optionalPeers": ["@absolutejs/health"] }, "sha512-jecp94uioEo16vKC90R0ibYujrWXVSOcy/6MqqVfPE1GhTie2WGUULYHyHqpblI+MlaxhoE+X4UtPVQsWL4wQA=="],
 
     "@types/bun": ["@types/bun@1.3.14", "", { "dependencies": { "bun-types": "1.3.14" } }, "sha512-h1hFqFVcvAvD9j9K7ZW7vd82aSA+rTdznZa+5bwvCwqSB1jmmfLcbIWhOLx1/+boy/xmjgCs/OMUL8hRJSmnPw=="],
 

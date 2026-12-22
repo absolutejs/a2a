@@ -1,3 +1,14 @@
+import { A2aBodyLimit } from "./execution";
+import { type A2aStreamResponse, type A2aTask } from "./types";
+import {
+  a2aOwnerKey,
+  admit,
+  buffer,
+  snapshot,
+  text,
+  bound,
+  watchA2aTask,
+} from "./execution";
 import type { ActionRequestInput } from "@absolutejs/agency";
 import {
   A2A_AGENT_CARD_PATH,
@@ -59,37 +70,61 @@ const sseResponse = (
   id: unknown,
   events: AsyncIterable<unknown>,
   method: string,
+  committed?: number,
+  stop?: AbortController,
 ) => {
-  const encoder = new TextEncoder();
+  const encoder = new TextEncoder(),
+    iterator = events[Symbol.asyncIterator]();
+  let closed = false,
+    count = 0,
+    bytes = 0;
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
+    async pull(controller) {
       try {
-        for await (const result of events) {
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ id, jsonrpc: "2.0", result })}\n\n`,
-            ),
-          );
+        const item = await iterator.next();
+        if (closed) return;
+        if (item.done) {
+          closed = true;
+          controller.close();
+          return;
         }
-        controller.close();
+        const chunk = encoder.encode(
+          "data: " +
+            JSON.stringify({ id, jsonrpc: "2.0", result: item.value }) +
+            "\n\n",
+        );
+        bytes += chunk.byteLength;
+        if (++count > 4096 || bytes > 4194304) throw Error("A2A stream limit");
+        controller.enqueue(chunk);
       } catch (error) {
+        if (closed) return;
+        closed = true;
+        stop?.abort();
+        recordA2aFailure("requests", method, error);
         controller.enqueue(
           encoder.encode(
-            `data: ${JSON.stringify({
-              error: { code: -32603, message: "Internal error" },
-              id,
-              jsonrpc: "2.0",
-            })}\n\n`,
+            "data: " +
+              JSON.stringify({
+                id,
+                jsonrpc: "2.0",
+                error: { code: -32603, message: "Internal error" },
+              }) +
+              "\n\n",
           ),
         );
         controller.close();
-        if (!isAgencyRequired(error))
-          recordA2aFailure("requests", method, error);
+        await iterator.return?.();
       }
+    },
+    async cancel() {
+      closed = true;
+      stop?.abort();
+      await iterator.return?.();
     },
   });
   return new Response(stream, {
     headers: {
+      ...(committed ? { "a2a-committed-events": String(committed) } : {}),
       "cache-control": "no-cache",
       "content-type": "text/event-stream",
       "x-accel-buffering": "no",
@@ -155,21 +190,44 @@ const withAgency = async <Caller, Result>(
   const integration = config.agency;
   if (!integration) return run();
   const resumed = resumeActionId(params);
-  let actionId = resumed;
-  if (!actionId) {
-    const requested = await integration.agency.request(
-      integration.actionFor?.(operation, params, context) ??
-        defaultAction(operation, params, context),
-    );
-    actionId = requested.action.actionId;
-    if (requested.decision.kind !== "allow") {
-      throw new AgencyRequiredError(
-        actionId,
-        requested.decision.requestable,
-        requested.decision.reason,
-      );
-    }
+  const normalized = structuredClone(params);
+  if (isRecord(normalized) && isRecord(normalized.metadata)) {
+    delete normalized.metadata[ABSOLUTE_AGENCY_EXTENSION];
+    if (!Object.keys(normalized.metadata).length) delete normalized.metadata;
   }
+  const action =
+    integration.actionFor?.(operation, structuredClone(normalized), context) ??
+    defaultAction(operation, normalized, context);
+  const key =
+    action.idempotencyKey ??
+    (isRecord(normalized) && isRecord(normalized.message)
+      ? normalized.message.messageId
+      : isRecord(normalized)
+        ? normalized.id
+        : undefined);
+  const requested = await integration.agency.request({
+    ...action,
+    actor: context.actor,
+    idempotencyKey: key
+      ? JSON.stringify([context.authorizationKey, operation, key])
+      : undefined,
+    input: {
+      owner: context.authorizationKey,
+      operation,
+      params: normalized,
+      action: action.input,
+      method: context.method,
+    },
+  });
+  const actionId = requested.action.actionId;
+  if (resumed !== undefined && resumed !== actionId)
+    throw Error("Mismatched Agency action");
+  if (requested.decision.kind !== "allow" && !resumed)
+    throw new AgencyRequiredError(
+      actionId,
+      requested.decision.requestable,
+      "Approval required",
+    );
   const lease = await integration.agency.issueLease(actionId);
   return (
     await integration.agency.execute({
@@ -292,6 +350,9 @@ export const createA2aHandler = <Caller>(
   unwatched: A2aServerConfig<Caller>,
 ) => {
   const config = watchConfig(unwatched);
+  if (typeof config.execution?.classify !== "function")
+    throw Error("A2A execution policy required");
+  bound(config.maxRequestBytes ?? 1048576);
   const path = config.path ?? "/a2a";
   const card = config.agency
     ? withAgencyExtension(config.agentCard)
@@ -342,7 +403,7 @@ export const createA2aHandler = <Caller>(
 
     const auth = await config.authorize(request);
     if (!auth.ok) {
-      return new Response(auth.reason ?? "Unauthorized", {
+      return new Response("Unauthorized", {
         status: auth.status ?? 401,
       });
     }
@@ -358,12 +419,14 @@ export const createA2aHandler = <Caller>(
       if (declared > maxRequestBytes) {
         return errorResponse(null, -32600, "Request body too large");
       }
-      const source = await request.text();
+      const source = await text(request, maxRequestBytes);
       if (new TextEncoder().encode(source).byteLength > maxRequestBytes) {
         return errorResponse(null, -32600, "Request body too large");
       }
       body = JSON.parse(source);
-    } catch {
+    } catch (e) {
+      if (e instanceof A2aBodyLimit)
+        return errorResponse(null, -32600, "Request body too large");
       return errorResponse(null, -32700, "Invalid JSON payload");
     }
     if (!isRecord(body) || body.jsonrpc !== "2.0" || !("id" in body)) {
@@ -378,12 +441,28 @@ export const createA2aHandler = <Caller>(
         },
       ]);
     }
+    let owner: string;
+    try {
+      owner = a2aOwnerKey(auth, auth.authorizationKey);
+    } catch {
+      return errorResponse(id, -32600, "Invalid caller scope");
+    }
+    const stop = new AbortController(),
+      signal = AbortSignal.any([stop.signal, request.signal]);
     const context: A2aRequestContext<Caller> = {
+      tenantId: auth.tenantId,
+      callerId: auth.callerId,
+      method: String(body.method),
+      signal,
       actor: auth.actor,
-      authorizationKey: auth.authorizationKey,
+      authorizationKey: owner,
       caller: auth.caller,
       request,
-      ...(auth.taskLabels === undefined ? {} : { taskLabels: auth.taskLabels }),
+      taskLabels: {
+        ...auth.taskLabels,
+        tenantId: auth.tenantId,
+        callerId: auth.callerId,
+      },
     };
     const requiredExtensions = (card.capabilities.extensions ?? [])
       .filter((extension) => extension.required === true)
@@ -412,69 +491,168 @@ export const createA2aHandler = <Caller>(
     ) {
       return errorResponse(id, -32602, "Invalid tenant routing parameter");
     }
+    if (
+      isRecord(params) &&
+      params.tenant !== undefined &&
+      params.tenant !== auth.tenantId
+    )
+      return errorResponse(id, -32602, "Tenant mismatch");
     const method =
       typeof body.method === "string" && KNOWN_METHODS.has(body.method)
         ? body.method
         : "other";
     try {
       const response = await (async (): Promise<Response> => {
-        if (body.method === "SendMessage") {
-          if (!isRecord(params) || !validMessage(params.message)) {
+        const grantFor = () =>
+          admit(
+            config.execution,
+            {
+              owner,
+              tenantId: auth.tenantId,
+              callerId: auth.callerId,
+              destination: agentInterface.url,
+              method,
+              params,
+              direction: "inbound",
+            },
+            context,
+            request.signal,
+          );
+        async function mutate<T>(run: () => Promise<T>) {
+          const grant = await grantFor();
+          if (!grant) throw Error("A2A write grant missing");
+          return grant(async (key) => {
+            context.idempotencyKey = key;
+            return run();
+          });
+        }
+        if (method === "SendMessage" || method === "SendStreamingMessage") {
+          const streaming = method === "SendStreamingMessage";
+          if (streaming && card.capabilities.streaming !== true)
+            return errorResponse(id, -32004, "Streaming is not supported");
+          if (!isRecord(params) || !validMessage(params.message))
             return errorResponse(id, -32602, "Invalid parameters");
-          }
+          const input = params as A2aSendMessageRequest;
+          if (
+            !input.message.messageId.trim() ||
+            input.message.messageId.length > 512
+          )
+            return errorResponse(id, -32602, "Invalid message ID");
+          const taskId = input.message.taskId;
+          if (
+            taskId !== undefined &&
+            (!taskId ||
+              typeof taskId !== "string" ||
+              !(await config.taskStore.get(taskId, owner)))
+          )
+            return errorResponse(id, -32001, "Task not found");
+          const persist = async (event: A2aStreamResponse) => {
+            if ("task" in event) {
+              const t = event.task;
+              if (
+                !t?.id ||
+                !t.contextId ||
+                !t.status?.state ||
+                (taskId && t.id !== taskId)
+              )
+                throw Error("Invalid task");
+              await config.taskStore.save(t, owner, context.taskLabels);
+            }
+          };
+          const run = async function* (
+            key?: string,
+          ): AsyncGenerator<A2aStreamResponse> {
+            const watcher = taskId
+              ? watchA2aTask(config.taskStore, taskId, owner)
+              : undefined;
+            try {
+              await watcher?.ready;
+              context.signal = watcher
+                ? AbortSignal.any([signal, watcher.signal])
+                : signal;
+              context.signal.throwIfAborted();
+              context.idempotencyKey = key;
+              if (streaming && config.sendStreamingMessage)
+                yield* config.sendStreamingMessage(input, context);
+              else
+                yield (await config.sendMessage(
+                  input,
+                  context,
+                )) as A2aStreamResponse;
+            } finally {
+              watcher?.close();
+            }
+          };
+          let live: AsyncGenerator<A2aStreamResponse> | undefined;
           const result = await withAgency(
             "SendMessage",
             params,
             context,
             config,
             async () => {
-              const sent = await config.sendMessage(
-                params as A2aSendMessageRequest,
-                context,
-              );
-              if (sent.task) {
-                await config.taskStore.save(
-                  sent.task,
-                  context.authorizationKey,
-                  context.taskLabels,
-                );
-              }
-              return sent;
+              const grant = await grantFor();
+              if (grant)
+                return grant(async (key) => {
+                  const events = await buffer(run(key));
+                  for (const event of events)
+                    if (
+                      !isRecord(event) ||
+                      ![
+                        "task",
+                        "message",
+                        "statusUpdate",
+                        "artifactUpdate",
+                      ].some((k) => isRecord(Reflect.get(event, k)))
+                    )
+                      throw Error("Invalid write result");
+                  return events;
+                });
+              if (!streaming) return buffer(run());
+              live = run();
+              const first = await live.next();
+              if (first.done) throw Error("Empty stream");
+              return [first.value];
             },
           );
-          return resultResponse(id, result);
-        }
-        if (body.method === "SendStreamingMessage") {
-          if (card.capabilities.streaming !== true) {
-            return errorResponse(id, -32004, "Streaming is not supported");
+          if (!streaming) {
+            await persist(result[0]!);
+            return resultResponse(id, result[0]);
           }
-          if (!isRecord(params) || !validMessage(params.message)) {
-            return errorResponse(id, -32602, "Invalid parameters");
+          if (!live) {
+            const last = new Map<string, A2aTask>();
+            for (const e of result)
+              if ("task" in e) last.set(e.task.id, e.task);
+            for (const task of last.values()) await persist({ task });
+            return sseResponse(
+              id,
+              (async function* () {
+                yield* result;
+              })(),
+              method,
+              result.length,
+            );
           }
-          const events = config.sendStreamingMessage
-            ? config.sendStreamingMessage(
-                params as A2aSendMessageRequest,
-                context,
-              )
-            : (async function* () {
-                yield await config.sendMessage(
-                  params as A2aSendMessageRequest,
-                  context,
-                );
-              })();
-          const persisted = (async function* () {
-            for await (const event of events) {
-              if ("task" in event) {
-                await config.taskStore.save(
-                  event.task,
-                  context.authorizationKey,
-                  context.taskLabels,
-                );
+          const rest: AsyncGenerator<A2aStreamResponse> = live;
+          return sseResponse(
+            id,
+            (async function* () {
+              try {
+                for (const e of result) {
+                  await persist(e);
+                  yield e;
+                }
+                for await (const e of rest) {
+                  await persist(e);
+                  yield e;
+                }
+              } finally {
+                await rest.return(undefined);
               }
-              yield event;
-            }
-          })();
-          return sseResponse(id, persisted, method);
+            })(),
+            method,
+            undefined,
+            stop,
+          );
         }
         if (body.method === "GetTask") {
           if (!isRecord(params) || typeof params.id !== "string") {
@@ -487,7 +665,13 @@ export const createA2aHandler = <Caller>(
           const historyLength = (params as A2aGetTaskRequest).historyLength;
           const visibleTask =
             task && historyLength !== undefined && task.history
-              ? { ...task, history: task.history.slice(-historyLength) }
+              ? {
+                  ...task,
+                  history:
+                    historyLength === 0
+                      ? []
+                      : task.history.slice(-historyLength),
+                }
               : task;
           return visibleTask
             ? resultResponse(id, visibleTask)
@@ -517,29 +701,57 @@ export const createA2aHandler = <Caller>(
           if (!isRecord(params) || typeof params.id !== "string") {
             return errorResponse(id, -32602, "Invalid parameters");
           }
+          const taskId = params.id;
+          const owned = await config.taskStore.get(taskId, owner);
+          if (!owned) return errorResponse(id, -32001, "Task not found");
           const task = await withAgency(
             "CancelTask",
             params,
             context,
             config,
-            async () =>
-              config.cancelTask
-                ? config.cancelTask(params as A2aCancelTaskRequest, context)
-                : config.taskStore.cancel(
-                    params.id as string,
-                    context.authorizationKey,
-                    new Date().toISOString(),
-                  ),
+            () =>
+              mutate(async () => {
+                const stopped = await config.taskStore.cancel(
+                  taskId,
+                  owner,
+                  new Date().toISOString(),
+                );
+                if (!stopped) return null;
+                if (
+                  config.cancelTask &&
+                  stopped.status.state !== "TASK_STATE_CANCELED"
+                ) {
+                  const confirmed = await config.cancelTask(
+                    params as A2aCancelTaskRequest,
+                    context,
+                  );
+                  if (
+                    confirmed.id !== taskId ||
+                    confirmed.contextId !== owned.contextId
+                  )
+                    throw Error("Invalid cancellation result");
+                  if (
+                    [
+                      "TASK_STATE_COMPLETED",
+                      "TASK_STATE_CANCELED",
+                      "TASK_STATE_REJECTED",
+                      "TASK_STATE_FAILED",
+                    ].includes(confirmed.status.state)
+                  ) {
+                    await config.taskStore.save(
+                      confirmed,
+                      owner,
+                      context.taskLabels,
+                    );
+                    return confirmed;
+                  }
+                }
+                return stopped;
+              }),
           );
-          if (!task) return errorResponse(id, -32002, "Task not cancelable");
-          if (config.cancelTask) {
-            await config.taskStore.save(
-              task,
-              context.authorizationKey,
-              context.taskLabels,
-            );
-          }
-          return resultResponse(id, task);
+          return task
+            ? resultResponse(id, task)
+            : errorResponse(id, -32002, "Task not cancelable");
         }
         if (body.method === "SubscribeToTask") {
           if (card.capabilities.streaming !== true) {
@@ -569,7 +781,7 @@ export const createA2aHandler = <Caller>(
                 yield { task: current } as const;
                 while (!TERMINAL_TASK_STATES.has(current.status.state)) {
                   await new Promise((resolve) => setTimeout(resolve, 250));
-                  if (request.signal.aborted) return;
+                  if (signal.aborted) return;
                   const next = await config.taskStore.get(
                     current.id,
                     context.authorizationKey,
@@ -589,7 +801,7 @@ export const createA2aHandler = <Caller>(
                 yield* updates;
               })()
             : updates;
-          return sseResponse(id, withInitial, method);
+          return sseResponse(id, withInitial, method, undefined, stop);
         }
         if (
           body.method === "CreateTaskPushNotificationConfig" ||
@@ -627,13 +839,13 @@ export const createA2aHandler = <Caller>(
             } catch {
               return errorResponse(id, -32602, "Invalid push URL");
             }
-            const created = await store.create(
-              {
-                ...(params as A2aPushNotificationConfig),
-                taskId: params.taskId,
-                url: pushUrl,
-              },
-              context.authorizationKey,
+            const createParams = {
+              ...(params as A2aPushNotificationConfig),
+              taskId: params.taskId,
+              url: pushUrl,
+            };
+            const created = await mutate(async () =>
+              store.create(createParams, owner),
             );
             return resultResponse(id, created);
           }
@@ -685,10 +897,9 @@ export const createA2aHandler = <Caller>(
               ? resultResponse(id, found)
               : errorResponse(id, -32001, "Push configuration not found");
           }
-          const deleted = await store.delete(
-            params.taskId,
-            params.id,
-            context.authorizationKey,
+          const { taskId, id: configId } = params;
+          const deleted = await mutate(async () =>
+            store.delete(taskId, configId, owner),
           );
           return deleted
             ? resultResponse(id, {})

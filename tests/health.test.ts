@@ -1,3 +1,4 @@
+import { policy, clientPolicy, scope } from "./policy";
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   A2A_PROTOCOL_VERSION,
@@ -43,9 +44,11 @@ const run = async (name: A2aHealthCheckName) => {
 
 const setup = (overrides: Partial<A2aServerConfig<{ id: string }>> = {}) => {
   const handler = createA2aHandler<{ id: string }>({
+    execution: policy,
     agentCard: card,
     authorize: () => ({
       actor: { agentId: "caller-agent", scopes: ["a2a"], userId: "user-1" },
+      ...scope,
       authorizationKey: "user-1",
       caller: { id: "user-1" },
       ok: true as const,
@@ -63,7 +66,7 @@ const setup = (overrides: Partial<A2aServerConfig<{ id: string }>> = {}) => {
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) =>
     (await handler(new Request(input, init))) ??
     new Response("not found", { status: 404 });
-  return createA2aClient({ agentCard: card, fetch });
+  return createA2aClient({ ...clientPolicy, agentCard: card, fetch });
 };
 
 const message = (id: string) => ({
@@ -158,9 +161,11 @@ describe("a2a health", () => {
   test("made-up methods are logged as other", async () => {
     setup();
     const handler = createA2aHandler<{ id: string }>({
+      execution: policy,
       agentCard: card,
       authorize: () => ({
         actor: { agentId: "a", scopes: [], userId: "u" },
+        ...scope,
         authorizationKey: "u",
         caller: { id: "u" },
         ok: true as const,
@@ -195,6 +200,7 @@ describe("a2a health", () => {
 
   test("a remote agent that can't be reached fails remote", async () => {
     const client = createA2aClient({
+      ...clientPolicy,
       agentCard: card,
       fetch: async () => {
         throw new TypeError("fetch failed");

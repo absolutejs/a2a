@@ -24,6 +24,7 @@ const namespaceOf = (namespace: string) => {
 export const a2aPostgresSchemaSql = (namespace = "a2a") => {
   const ns = namespaceOf(namespace);
   return `CREATE SCHEMA IF NOT EXISTS ${ns};
+CREATE TABLE IF NOT EXISTS ${ns}.scope_reviews(task_id text PRIMARY KEY,actor text NOT NULL,evidence text NOT NULL,tenant text NOT NULL,caller text NOT NULL,reviewed_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS ${ns}.tasks (
   task_id text PRIMARY KEY,
   authorization_key text NOT NULL,
@@ -90,7 +91,9 @@ export const createPostgresA2aTaskStore = ({
   return {
     cancel: async (id, authorizationKey, now) => {
       const result = await client.query<TaskRow>(
-        `UPDATE ${ns}.tasks SET state = 'TASK_STATE_CANCELED', data = jsonb_set(jsonb_set(data, '{status,state}', '"TASK_STATE_CANCELED"'::jsonb, true), '{status,timestamp}', to_jsonb($3::text), true), updated_at = $3::timestamptz
+        `UPDATE ${ns}.tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
+ data = CASE WHEN state='TASK_STATE_SUBMITTED' THEN jsonb_set(data,'{status}',jsonb_build_object('state','TASK_STATE_CANCELED','timestamp',$3::text))
+ ELSE jsonb_set(data,'{metadata}',jsonb_build_object('cancelRequestedAt',$3::text)||coalesce(data->'metadata','{}'::jsonb)) END, updated_at = $3::timestamptz
          WHERE task_id = $1 AND authorization_key = $2 AND state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') RETURNING data`,
         [id, authorizationKey, now],
       );
@@ -98,7 +101,9 @@ export const createPostgresA2aTaskStore = ({
     },
     cancelForOperator: async (id, labels, now) => {
       const result = await client.query<OperatorTaskRow>(
-        `UPDATE ${ns}.tasks SET state = 'TASK_STATE_CANCELED', data = jsonb_set(jsonb_set(data, '{status,state}', '"TASK_STATE_CANCELED"'::jsonb, true), '{status,timestamp}', to_jsonb($3::text), true), updated_at = $3::timestamptz
+        `UPDATE ${ns}.tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
+ data = CASE WHEN state='TASK_STATE_SUBMITTED' THEN jsonb_set(data,'{status}',jsonb_build_object('state','TASK_STATE_CANCELED','timestamp',$3::text))
+ ELSE jsonb_set(data,'{metadata}',jsonb_build_object('cancelRequestedAt',$3::text)||coalesce(data->'metadata','{}'::jsonb)) END, updated_at = $3::timestamptz
          WHERE task_id = $1 AND labels @> $2::jsonb AND state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') RETURNING labels, data`,
         [id, JSON.stringify(labels), now],
       );
@@ -222,7 +227,10 @@ export const createPostgresA2aTaskStore = ({
         `INSERT INTO ${ns}.tasks (task_id, authorization_key, context_id, state, data, labels) VALUES ($1,$2,$3,$4,$5::jsonb,COALESCE($6::jsonb, '{}'::jsonb))
          ON CONFLICT (task_id) DO UPDATE SET context_id = EXCLUDED.context_id, state = EXCLUDED.state, data = EXCLUDED.data, labels = COALESCE($6::jsonb, ${ns}.tasks.labels), updated_at = now()
          WHERE ${ns}.tasks.authorization_key = EXCLUDED.authorization_key
-           AND (${ns}.tasks.state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR ${ns}.tasks.data = EXCLUDED.data)
+           AND ${ns}.tasks.context_id=EXCLUDED.context_id
+ AND ($6::jsonb IS NULL OR ${ns}.tasks.labels=EXCLUDED.labels)
+ AND (${ns}.tasks.data#>>'{metadata,cancelRequestedAt}' IS NULL OR EXCLUDED.state IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR EXCLUDED.data#>>'{metadata,cancelRequestedAt}'=${ns}.tasks.data#>>'{metadata,cancelRequestedAt}')
+ AND (${ns}.tasks.state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR ${ns}.tasks.data = EXCLUDED.data)
          RETURNING task_id`,
         [
           task.id,
@@ -240,3 +248,57 @@ export const createPostgresA2aTaskStore = ({
     },
   };
 };
+
+import { a2aOwnerKey, type A2aScope } from "./execution";
+/** Migrate a host-verified full snapshot and record the decision in one statement. */
+export async function migrateA2aTaskOwner(
+  client: A2aSqlClient,
+  review: {
+    scope: A2aScope;
+    legacyKey: string;
+    authorizationKey: string;
+    task: A2aTask;
+    labels: A2aTaskLabels;
+    actor: string;
+    evidence: string;
+  },
+  namespace = "a2a",
+) {
+  const ns = namespaceOf(namespace);
+  if (
+    !review.actor.trim() ||
+    !review.evidence.trim() ||
+    !review.legacyKey.trim() ||
+    review.legacyKey.startsWith('["a2a-v2",')
+  )
+    throw Error("A2A scope review required");
+  const { tenantId, callerId } = review.scope;
+  if (
+    (review.labels.tenantId !== undefined &&
+      review.labels.tenantId !== tenantId) ||
+    (review.labels.callerId !== undefined &&
+      review.labels.callerId !== callerId)
+  )
+    throw Error("Conflicting A2A labels");
+  const owner = a2aOwnerKey(review.scope, review.authorizationKey);
+  const r = await client.query(
+    `WITH moved AS (
+ UPDATE ${ns}.tasks SET authorization_key=$2,labels=$3::jsonb WHERE task_id=$1 AND authorization_key=$4 AND data=$5::jsonb AND labels=$6::jsonb AND context_id=$7 AND state=$8 RETURNING task_id
+ ) INSERT INTO ${ns}.scope_reviews(task_id,actor,evidence,tenant,caller) SELECT task_id,$9,$10,$11,$12 FROM moved RETURNING task_id`,
+    [
+      review.task.id,
+      owner,
+      JSON.stringify({ ...review.labels, tenantId, callerId }),
+      review.legacyKey,
+      JSON.stringify(review.task),
+      JSON.stringify(review.labels),
+      review.task.contextId,
+      review.task.status.state,
+      review.actor,
+      review.evidence,
+      tenantId,
+      callerId,
+    ],
+  );
+  if (r.rows.length !== 1) throw Error("A2A migration snapshot mismatch");
+}

@@ -7,6 +7,7 @@ export {
 } from "./client";
 export {
   a2aPostgresSchemaSql,
+  migrateA2aTaskOwner,
   createPostgresA2aTaskStore,
   type A2aSqlClient,
   type A2aSqlResult,
@@ -51,3 +52,10 @@ export {
   type A2aTaskStore,
   type A2aStreamResponse,
 } from "./types";
+export {
+  a2aOwnerKey,
+  watchA2aTask,
+  type A2aScope,
+  type A2aExecutionPolicy,
+  type A2aOperation,
+} from "./execution";

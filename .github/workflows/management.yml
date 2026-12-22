@@ -38,7 +38,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
+      - uses: absolutejs/scripts/publishing/patched-bun@d44e01d3a37760f46aa54cbb693d427cbd04afa2
       - uses: actions/setup-node@v5
         with:
           # Trusted publishing needs npm 11.5.1 or newer, which Node 24 ships.

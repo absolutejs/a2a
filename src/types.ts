@@ -246,6 +246,8 @@ export type A2aTaskOperatorStore = {
 export type A2aAuthResult<Caller> =
   | { ok: false; reason?: string; status?: 401 | 403 }
   | {
+      tenantId: string;
+      callerId: string;
       actor: AgentActor;
       authorizationKey: string;
       caller: Caller;
@@ -254,9 +256,14 @@ export type A2aAuthResult<Caller> =
     };
 
 export type A2aRequestContext<Caller> = {
+  tenantId: string;
+  callerId: string;
   actor: AgentActor;
   authorizationKey: string;
   caller: Caller;
+  method: string;
+  signal: AbortSignal;
+  idempotencyKey?: string;
   request: Request;
   taskLabels?: A2aTaskLabels;
 };
@@ -271,6 +278,9 @@ export type A2aAgencyOptions<Caller> = {
 };
 
 export type A2aServerConfig<Caller> = {
+  execution: import("./execution").A2aExecutionPolicy<
+    A2aRequestContext<Caller>
+  >;
   agency?: A2aAgencyOptions<Caller>;
   agentCard: A2aAgentCard;
   authorize: (

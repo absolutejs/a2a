@@ -11,7 +11,7 @@ type Stored = {
 export const createMemoryA2aPushNotificationConfigStore =
   (): A2aPushNotificationConfigStore => {
     const rows = new Map<string, Stored>();
-    const key = (taskId: string, id: string) => `${taskId}\u0000${id}`;
+    const key = (taskId: string, id: string) => JSON.stringify([taskId, id]);
     return {
       create: (config, authorizationKey) => {
         const id = config.id ?? crypto.randomUUID();
@@ -23,6 +23,8 @@ export const createMemoryA2aPushNotificationConfigStore =
           id,
           taskId: config.taskId,
         };
+        if (rows.has(key(config.taskId, id)))
+          throw Error("Duplicate push configuration");
         rows.set(key(config.taskId, id), {
           authorizationKey,
           config: complete,

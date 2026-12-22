@@ -1,3 +1,4 @@
+import { policy, clientPolicy, scope } from "./policy";
 import { describe, expect, test } from "bun:test";
 import {
   allowAllPolicy,
@@ -42,6 +43,7 @@ const task = (id: string): A2aTask => ({
 
 const makeHandler = () =>
   createA2aHandler({
+    execution: policy,
     agency: {
       agency: createAgency({
         policy: allowAllPolicy(),
@@ -57,6 +59,7 @@ const makeHandler = () =>
               scopes: ["a2a"],
               userId: "user-1",
             },
+            ...scope,
             authorizationKey: "user-1",
             caller: { id: "user-1" },
             ok: true as const,
@@ -81,6 +84,7 @@ describe("A2A 1.0 server and client", () => {
     });
     expect(discovered.capabilities.extensions?.[0]?.uri).toContain("agency");
     const client = createA2aClient({
+      ...clientPolicy,
       agentCard: discovered,
       fetch: localFetch,
       headers: { authorization: "Bearer good" },
@@ -95,7 +99,7 @@ describe("A2A 1.0 server and client", () => {
     expect(sent.task?.id).toBe("task-m1");
     expect((await client.getTask({ id: "task-m1" })).id).toBe("task-m1");
     expect((await client.cancelTask({ id: "task-m1" })).status.state).toBe(
-      "TASK_STATE_CANCELED",
+      "TASK_STATE_WORKING",
     );
   });
 
@@ -128,9 +132,11 @@ describe("A2A 1.0 server and client", () => {
   test("persists authentication-controlled labels for bounded operator views", async () => {
     const taskStore = createMemoryA2aTaskStore();
     const handler = createA2aHandler({
+      execution: policy,
       agentCard: card,
       authorize: () => ({
         actor: { agentId: "agent-1", scopes: ["a2a"], userId: "user-1" },
+        ...scope,
         authorizationKey: "private-owner-key",
         caller: {},
         ok: true,
@@ -207,10 +213,12 @@ describe("A2A 1.0 server and client", () => {
       store: createMemoryAgencyStore(),
     });
     const handler = createA2aHandler({
+      execution: policy,
       agency: { agency },
       agentCard: card,
       authorize: () => ({
         actor: { agentId: "agent", scopes: ["a2a"], userId: "user" },
+        ...scope,
         authorizationKey: "user",
         caller: {},
         ok: true,
@@ -223,7 +231,11 @@ describe("A2A 1.0 server and client", () => {
     const localFetch = async (input: RequestInfo | URL, init?: RequestInit) =>
       (await handler(new Request(input, init))) ??
       new Response(null, { status: 404 });
-    const client = createA2aClient({ agentCard: card, fetch: localFetch });
+    const client = createA2aClient({
+      ...clientPolicy,
+      agentCard: card,
+      fetch: localFetch,
+    });
     let actionId = "";
     try {
       await client.sendMessage({
@@ -282,9 +294,11 @@ describe("A2A 1.0 server and client", () => {
       ],
     };
     const handler = createA2aHandler({
+      execution: policy,
       agentCard: productionCard,
       authorize: () => ({
         actor: { agentId: "agent", scopes: ["a2a"], userId: "user" },
+        ...scope,
         authorizationKey: "user",
         caller: {},
         ok: true,
@@ -321,6 +335,7 @@ describe("A2A 1.0 server and client", () => {
       (await handler(new Request(input, init))) ??
       new Response(null, { status: 404 });
     const client = createA2aClient({
+      ...clientPolicy,
       agentCard: productionCard,
       fetch: localFetch,
     });
@@ -407,9 +422,11 @@ describe("A2A 1.0 server and client", () => {
       },
     };
     const handler = createA2aHandler({
+      execution: policy,
       agentCard: requiredCard,
       authorize: () => ({
         actor: { agentId: "agent", scopes: ["a2a"], userId: "user" },
+        ...scope,
         authorizationKey: "user",
         caller: {},
         ok: true,
@@ -483,6 +500,7 @@ describe("A2A 1.0 server and client", () => {
   test("refuses capability claims without corresponding server configuration", () => {
     expect(() =>
       createA2aHandler({
+        execution: policy,
         agentCard: { ...card, capabilities: { pushNotifications: true } },
         authorize: () => ({ ok: false }),
         sendMessage: ({ message }) => ({ task: task(message.messageId) }),

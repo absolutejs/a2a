@@ -37,7 +37,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Select the project runtime
+        id: runtime
+        run: |
+          if [[ -f .bun-version && $(cat .bun-version) == '1.4.5+absolute.2' ]]; then
+            echo "patched=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.runtime.outputs.patched == 'true'
+        uses: absolutejs/scripts/publishing/patched-bun@d44e01d3a37760f46aa54cbb693d427cbd04afa2
+      - if: steps.runtime.outputs.patched != 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -150,6 +159,11 @@ jobs:
             printf '%s\t%s\t%s\t%s\n' "$file" "$name" "$version" "$tag" >> "$RUNNER_TEMP/out/plan.tsv"
             echo "::endgroup::"
           done < plan.tsv
+      - if: steps.plan.outputs.pending == 'true' && github.repository == 'absolutejs/absolutejs'
+        name: Verify signed framework package when available
+        env:
+          ABSOLUTE_PACKAGE_PUBLIC_KEY: ${{ vars.ABSOLUTE_PACKAGE_PUBLIC_KEY }}
+        run: bash scripts/verifyPackageNote.sh "$RUNNER_TEMP/out"
       - if: steps.plan.outputs.pending == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

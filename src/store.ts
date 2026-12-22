@@ -1,3 +1,4 @@
+import { requestStop } from "./execution";
 import type {
   A2aOperatorTask,
   A2aTask,
@@ -49,10 +50,7 @@ export const createMemoryA2aTaskStore = (): A2aTaskStore &
       const row = rows.get(id);
       if (!row || row.authorizationKey !== authorizationKey) return undefined;
       if (terminal.has(row.task.status.state)) return undefined;
-      const task: A2aTask = {
-        ...row.task,
-        status: { state: "TASK_STATE_CANCELED", timestamp: now },
-      };
+      const task = requestStop(row.task, now);
       rows.set(id, {
         authorizationKey,
         labels: row.labels,
@@ -71,10 +69,7 @@ export const createMemoryA2aTaskStore = (): A2aTaskStore &
       ) {
         return undefined;
       }
-      const task: A2aTask = {
-        ...row.task,
-        status: { state: "TASK_STATE_CANCELED", timestamp: now },
-      };
+      const task = requestStop(row.task, now);
       rows.set(id, {
         authorizationKey: row.authorizationKey,
         labels: row.labels,
@@ -194,6 +189,21 @@ export const createMemoryA2aTaskStore = (): A2aTaskStore &
     },
     save: async (task, authorizationKey, labels) => {
       const existing = rows.get(task.id);
+      if (
+        existing &&
+        (existing.task.contextId !== task.contextId ||
+          (labels !== undefined &&
+            (Object.keys(labels).length !==
+              Object.keys(existing.labels).length ||
+              Object.entries(labels).some(
+                ([k, v]) => existing.labels[k] !== v,
+              ))) ||
+          (existing.task.metadata?.cancelRequestedAt &&
+            !terminal.has(task.status.state) &&
+            task.metadata?.cancelRequestedAt !==
+              existing.task.metadata.cancelRequestedAt))
+      )
+        throw Error("A2A task scope or cancellation changed");
       if (existing && existing.authorizationKey !== authorizationKey) {
         throw new Error("A2A task ownership cannot be changed");
       }

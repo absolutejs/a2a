@@ -1,3 +1,14 @@
+import { A2aBodyLimit } from "./execution";
+import {
+  admit,
+  buffer,
+  bound,
+  snapshot,
+  text as readText,
+  a2aOwnerKey,
+  type A2aScope,
+  type A2aExecutionPolicy,
+} from "./execution";
 import {
   A2A_AGENT_CARD_PATH,
   A2A_PROTOCOL_VERSION,
@@ -45,7 +56,11 @@ const recordRemote = async <Result>(
   } catch (error) {
     if (remoteFailed(error)) recordA2aFailure("remote", key, error);
     else recordA2aSuccess("remote", key);
-    throw error;
+    if (error instanceof A2aBodyLimit)
+      throw new A2aClientError("A2A response too large");
+    throw error instanceof A2aClientError
+      ? error
+      : new A2aClientError("A2A request failed");
   }
 };
 
@@ -59,7 +74,11 @@ async function* recordRemoteStream<Item>(
   } catch (error) {
     if (remoteFailed(error)) recordA2aFailure("remote", key, error);
     else recordA2aSuccess("remote", key);
-    throw error;
+    if (error instanceof A2aBodyLimit)
+      throw new A2aClientError("A2A response too large");
+    throw error instanceof A2aClientError
+      ? error
+      : new A2aClientError("A2A request failed");
   }
 }
 
@@ -134,6 +153,7 @@ const discover = async (
     timeoutMs?: number;
   },
 ): Promise<A2aAgentCard> => {
+  bound(options?.maxResponseBytes ?? 1048576);
   const discoveryUrl = new URL(
     A2A_AGENT_CARD_PATH,
     secureUrl(origin, "origin"),
@@ -144,6 +164,7 @@ const discover = async (
     signal: AbortSignal.timeout(options?.timeoutMs ?? 10_000),
   });
   if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
     throw new A2aClientError(
       "Agent Card discovery failed",
       undefined,
@@ -153,9 +174,10 @@ const discover = async (
   }
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (!contentType.includes("application/json")) {
+    void response.body?.cancel().catch(() => {});
     throw new A2aClientError("Agent Card response is not JSON");
   }
-  const text = await response.text();
+  const text = await readText(response, options?.maxResponseBytes ?? 1048576);
   if (
     new TextEncoder().encode(text).byteLength >
     (options?.maxResponseBytes ?? 1_048_576)
@@ -171,6 +193,9 @@ const discover = async (
 };
 
 export const createA2aClient = ({
+  scope,
+  allowedOrigins,
+  execution,
   agentCard,
   fetch: request = fetch,
   headers,
@@ -179,6 +204,9 @@ export const createA2aClient = ({
   protocolVersion = A2A_PROTOCOL_VERSION,
   timeoutMs = 30_000,
 }: {
+  scope: A2aScope;
+  allowedOrigins: readonly string[];
+  execution: A2aExecutionPolicy;
   agentCard: A2aAgentCard;
   extensions?: string[];
   fetch?: A2aFetch;
@@ -198,12 +226,59 @@ export const createA2aClient = ({
       `Agent does not advertise A2A ${protocolVersion} JSON-RPC`,
     );
   }
+  const destination = secureUrl(selected.url, "endpoint");
+  if (
+    !Array.isArray(allowedOrigins) ||
+    !allowedOrigins.includes(new URL(destination).origin) ||
+    typeof execution?.classify !== "function"
+  )
+    throw new A2aClientError("A2A destination or policy missing");
+  bound(maxResponseBytes);
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 2147483647
+  )
+    throw new A2aClientError("Invalid timeout");
+  a2aOwnerKey(scope, "client");
+  const { tenantId, callerId } = scope,
+    tenant = selected.tenant;
+  if (tenant !== undefined && tenant !== tenantId)
+    throw new A2aClientError("Tenant mismatch");
+  const prepare = async (method: string, input: unknown) => {
+    const params = snapshot({
+      ...((input ?? {}) as object),
+      ...(tenant === undefined ? {} : { tenant }),
+    });
+    if ("tenant" in params && params.tenant !== tenantId)
+      throw new A2aClientError("Tenant mismatch");
+    const grant = /^(Send|Cancel|Create|Delete)/.test(method)
+      ? await admit(
+          execution,
+          {
+            method,
+            tenantId,
+            callerId,
+            destination,
+            params,
+            direction: "outbound",
+          },
+          undefined,
+        )
+      : undefined;
+    return { params, grant };
+  };
   let counter = 0;
   const call = <Result>(method: string, params: unknown): Promise<Result> =>
-    recordRemote(method, () => callOnce<Result>(method, params));
+    recordRemote(method, async () => {
+      const plan = await prepare(method, params);
+      const run = (key?: string) => callOnce<Result>(method, plan.params, key);
+      return plan.grant ? plan.grant(run) : run();
+    });
   const callOnce = async <Result>(
     method: string,
     params: unknown,
+    key?: string,
   ): Promise<Result> => {
     const supplied = typeof headers === "function" ? await headers() : headers;
     const requestHeaders = new Headers(supplied);
@@ -212,14 +287,15 @@ export const createA2aClient = ({
       requestHeaders.set("a2a-extensions", extensions.join(","));
     }
     requestHeaders.set("content-type", "application/json");
-    const response = await request(selected.url, {
+    const id = "a2a_" + ++counter;
+    if (key) requestHeaders.set("idempotency-key", key);
+    const response = await request(destination, {
       body: JSON.stringify({
-        id: `a2a_${++counter}`,
+        id,
         jsonrpc: "2.0",
         method,
         params: {
           ...(typeof params === "object" && params !== null ? params : {}),
-          ...(selected.tenant === undefined ? {} : { tenant: selected.tenant }),
         },
       }),
       headers: requestHeaders,
@@ -228,6 +304,7 @@ export const createA2aClient = ({
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw new A2aClientError(
         "A2A HTTP request failed",
         undefined,
@@ -238,6 +315,7 @@ export const createA2aClient = ({
     const contentType =
       response.headers.get("content-type")?.toLowerCase() ?? "";
     if (!contentType.includes("application/json")) {
+      void response.body?.cancel().catch(() => {});
       throw new A2aClientError(
         "A2A response is not JSON",
         undefined,
@@ -245,7 +323,7 @@ export const createA2aClient = ({
         response.status,
       );
     }
-    const source = await response.text();
+    const source = await readText(response, maxResponseBytes);
     if (new TextEncoder().encode(source).byteLength > maxResponseBytes) {
       throw new A2aClientError(
         "A2A response is too large",
@@ -268,11 +346,12 @@ export const createA2aClient = ({
         response.status,
       );
     }
+    correlate(body, id);
     if (body.error) {
       throw new A2aClientError(
-        body.error.message,
+        "Remote A2A operation failed",
         body.error.code,
-        body.error.data,
+        safeDetails(body.error),
         response.status,
       );
     }
@@ -285,10 +364,24 @@ export const createA2aClient = ({
     method: string,
     params: unknown,
   ): AsyncGenerator<Result> =>
-    recordRemoteStream(method, streamOnce<Result>(method, params));
+    recordRemoteStream(
+      method,
+      (async function* () {
+        const plan = await prepare(method, params);
+        if (plan.grant)
+          yield* await plan.grant((key) =>
+            buffer(
+              streamOnce<Result>(method, plan.params, key),
+              maxResponseBytes,
+            ),
+          );
+        else yield* streamOnce<Result>(method, plan.params);
+      })(),
+    );
   const streamOnce = async function* <Result>(
     method: string,
     params: unknown,
+    key?: string,
   ): AsyncGenerator<Result> {
     const supplied = typeof headers === "function" ? await headers() : headers;
     const requestHeaders = new Headers(supplied);
@@ -297,14 +390,15 @@ export const createA2aClient = ({
     requestHeaders.set("content-type", "application/json");
     if (extensions.length > 0)
       requestHeaders.set("a2a-extensions", extensions.join(","));
-    const response = await request(selected.url, {
+    const id = "a2a_" + ++counter;
+    if (key) requestHeaders.set("idempotency-key", key);
+    const response = await request(destination, {
       body: JSON.stringify({
-        id: `a2a_${++counter}`,
+        id,
         jsonrpc: "2.0",
         method,
         params: {
           ...(typeof params === "object" && params !== null ? params : {}),
-          ...(selected.tenant === undefined ? {} : { tenant: selected.tenant }),
         },
       }),
       headers: requestHeaders,
@@ -312,6 +406,7 @@ export const createA2aClient = ({
       redirect: "error",
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw new A2aClientError(
         "A2A streaming request failed",
         undefined,
@@ -322,6 +417,7 @@ export const createA2aClient = ({
     const contentType =
       response.headers.get("content-type")?.toLowerCase() ?? "";
     if (!contentType.includes("text/event-stream")) {
+      void response.body?.cancel().catch(() => {});
       throw new A2aClientError(
         "A2A streaming response is not an event stream",
         undefined,
@@ -332,43 +428,59 @@ export const createA2aClient = ({
     const reader = response.body?.getReader();
     if (reader === undefined)
       throw new A2aClientError("A2A stream has no body");
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let bytes = 0;
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > maxResponseBytes) {
-        await reader.cancel();
-        throw new A2aClientError("A2A stream is too large");
-      }
-      buffer += decoder.decode(chunk.value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/u);
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const line = frame
-          .split(/\r?\n/u)
-          .find((entry) => entry.startsWith("data:"));
-        if (line === undefined) continue;
-        let envelope: {
-          error?: { code: number; data?: unknown; message: string };
-          result?: Result;
-        };
-        try {
-          envelope = JSON.parse(line.slice(5).trim()) as typeof envelope;
-        } catch {
-          throw new A2aClientError("A2A stream returned invalid JSON");
+    try {
+      let events = 0;
+      const decoder = new TextDecoder("utf8", { fatal: true });
+      let buffer = "";
+      let bytes = 0;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > maxResponseBytes) {
+          void reader.cancel().catch(() => {});
+          throw new A2aClientError("A2A stream is too large");
         }
-        if (envelope.error !== undefined) {
-          throw new A2aClientError(
-            envelope.error.message,
-            envelope.error.code,
-            envelope.error.data,
-          );
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/u);
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          const line = frame
+            .split(/\r?\n/u)
+            .filter((entry) => entry.startsWith("data:"))
+            .map((entry) => entry.slice(5))
+            .join("\n");
+          if (!line) continue;
+          let envelope: {
+            error?: { code: number; data?: unknown; message: string };
+            result?: Result;
+          };
+          try {
+            envelope = JSON.parse(line.trim()) as typeof envelope;
+          } catch {
+            throw new A2aClientError("A2A stream returned invalid JSON");
+          }
+          correlate(envelope, id);
+          if (++events > 4096) throw new A2aClientError("A2A record limit");
+          if (envelope.error !== undefined) {
+            throw new A2aClientError(
+              "Remote A2A operation failed",
+              envelope.error.code,
+              safeDetails(envelope.error),
+            );
+          }
+          if (envelope.result !== undefined) yield envelope.result;
         }
-        if (envelope.result !== undefined) yield envelope.result;
       }
+      if (
+        (buffer + decoder.decode()).trim() ||
+        !events ||
+        (key && response.headers.get("a2a-committed-events") !== String(events))
+      )
+        throw new A2aClientError("Incomplete A2A stream");
+    } finally {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
   };
 
@@ -410,3 +522,22 @@ export const createA2aClient = ({
       stream<A2aStreamResponse>("SubscribeToTask", { id }),
   };
 };
+
+function correlate(value: unknown, id: string) {
+  const r = value as Record<string, unknown>;
+  if (
+    !r ||
+    r.id !== id ||
+    r.jsonrpc !== "2.0" ||
+    "error" in r === "result" in r ||
+    ("error" in r &&
+      !Number.isSafeInteger((r.error as { code?: unknown })?.code))
+  )
+    throw new A2aClientError("Invalid A2A correlation");
+}
+function safeDetails(e: { code: number; data?: unknown }) {
+  if (e.code !== -32010 || !Array.isArray(e.data)) return;
+  const id = e.data[0]?.actionId;
+  if (typeof id === "string" && /^act_[A-Za-z0-9_-]{1,128}$/.test(id))
+    return [{ actionId: id }];
+}

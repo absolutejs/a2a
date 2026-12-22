@@ -29,6 +29,7 @@ refuse to advertise optional capabilities that are not configured.
 import { createA2aHandler, createPostgresA2aTaskStore } from "@absolutejs/a2a";
 
 const a2a = createA2aHandler({
+  execution: hostExecutionPolicy,
   path: "/a2a",
   agentCard: {
     name: "Support Agent",
@@ -64,6 +65,7 @@ capabilities are configured:
 import { createMemoryA2aPushNotificationConfigStore } from "@absolutejs/a2a";
 
 const a2a = createA2aHandler({
+  execution: hostExecutionPolicy,
   // ...the required configuration above
   pushNotifications: {
     store: createMemoryA2aPushNotificationConfigStore(),
@@ -133,6 +135,8 @@ const taskStore = createPostgresA2aTaskStore({ client });
 const authorized = {
   actor,
   authorizationKey,
+  tenantId: tenant.id,
+  callerId: actor.agentId,
   caller,
   ok: true as const,
   taskLabels: { clientId: actor.agentId, tenantId: tenant.id },
@@ -143,3 +147,32 @@ const posture = await taskStore.listForOperator({
   pageSize: 25,
 });
 ```
+
+## Migrating to 0.5
+
+Use the pinned Bun 1.4.5+absolute.2 build for development. Drain legacy workers and review active tasks before enabling the new handler. Both client and handler require an execution policy. Every send, including streaming, needs a trusted classification. Only use read-only for verified free reads. Cancellation and push configuration changes always require a grant.
+
+```ts
+const execution = {
+  classify: classifyFromHostRegistry,
+  authorizeWrite: authorizeExactOperation,
+};
+const client = createA2aClient({
+  agentCard,
+  execution,
+  scope: { tenantId, callerId },
+  allowedOrigins: ["https://agent.example"],
+});
+```
+
+The receiver must authenticate tenantId, callerId and authorizationKey independently. Ignore classifications from messages. Keep Agency configured when required. Both send paths use Agency, including checks on resumed approvals. The client snapshots its destination and requires an explicit origin before calling its headers callback.
+
+Each side supplies its own authorizeWrite(operation, context) returning an approval and a durable Reliability ToolLedger. The client context is undefined. Use createPostgresToolLedger with primary transactions and a protected exact JSON result store after applying TOOL_LEDGER_SCHEMA_SQL. Bind tenant to tenantId and account to callerId. Choose a stable businessKey per direction, destination and business intent. Reuse it across message and transport retries of the identical request. Use distinct one-time authorizationId values and Unix millisecond expiresAt. Forward the handler context's idempotencyKey and signal to downstream work. Do not use model-supplied grants. Retain independent Billing controls.
+
+Write streams are limited to 1,024 events and 4 MiB before commit. The server sends the committed count in `a2a-committed-events`. Keep that header through proxies. The protected client requires it for write streams. Read streams remain live. If the destination may have acted, fence workers and review pending ledger records. Confirm the exact result or document no effect with evidence and authorize again. Never automatically resubmit on a lost response.
+
+### Stored tasks
+
+Apply a2aPostgresSchemaSql and reconcile every existing task against an independent owner roster. Call migrateA2aTaskOwner with the reviewed scope, legacyKey, new authorizationKey, full task, labels, operator actor and evidence reference. The update compares the saved snapshot and records scope_reviews atomically. Reject conflicts. Migrate push stores separately with the same a2aOwnerKey. Custom stores must keep owner, context and labels immutable, reject terminal changes and retain stop requests. Task IDs remain globally unique. Restrict operator stores to trusted operators and require explicit tenant filters.
+
+Only submitted tasks cancel immediately. Claim work by persisting working status before dispatch. For detached workers use watchA2aTask(store, id, context.authorizationKey), await ready, check signal before dispatch, forward signal while running and close the watcher in finally. Active cancellation records metadata.cancelRequestedAt. Record a terminal state only after verified completion, confirmed cancellation or audited reconciliation. A stop request preserves the original ledger entry.

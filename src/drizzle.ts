@@ -1,3 +1,4 @@
+import { requestStop as cancelled } from "./execution";
 import { and, count, desc, eq, gte, notInArray, or, sql } from "drizzle-orm";
 import {
   customType,
@@ -57,15 +58,6 @@ const visibleTask = (
       historyLength === 0 ? [] : visible.history?.slice(-historyLength);
   return visible;
 };
-const cancelled = (task: A2aTask, now: string) => ({
-  ...structuredClone(task),
-  status: {
-    ...task.status,
-    state: "TASK_STATE_CANCELED" as const,
-    timestamp: now,
-  },
-});
-
 export const a2aDrizzleSchema = (namespace = "a2a") => {
   const schema = pgSchema(namespaceOf(namespace));
   const tasks = schema.table(
@@ -302,6 +294,13 @@ export const createDrizzleA2aTaskStore = <DB extends AnyPgDatabase>(
             updated_at: new Date(),
           },
           setWhere: and(
+            eq(tasks.context_id, task.contextId),
+            labels === undefined
+              ? undefined
+              : eq(tasks.labels, encodedJsonb(labels)),
+            terminalStates.includes(task.status.state)
+              ? undefined
+              : sql`(${tasks.data}#>>'{metadata,cancelRequestedAt}' IS NULL OR ${tasks.data}#>>'{metadata,cancelRequestedAt}'=${task.metadata?.cancelRequestedAt ?? null})`,
             eq(tasks.authorization_key, authorizationKey),
             or(
               notInArray(tasks.state, terminalStates),
