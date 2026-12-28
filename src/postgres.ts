@@ -5,6 +5,7 @@ import type {
   A2aTaskOperatorStore,
   A2aTaskStore,
 } from "./types";
+import { tablesOf, type A2aTables } from "./tables";
 
 export type A2aSqlResult<Row> = { rows: Row[] };
 export type A2aSqlClient = {
@@ -14,18 +15,10 @@ export type A2aSqlClient = {
   ) => Promise<A2aSqlResult<Row>>;
 };
 
-const namespaceOf = (namespace: string) => {
-  if (!/^[a-z_][a-z0-9_]*$/.test(namespace)) {
-    throw new Error("A2A namespace must be a simple identifier");
-  }
-  return namespace;
-};
-
-export const a2aPostgresSchemaSql = (namespace = "a2a") => {
-  const ns = namespaceOf(namespace);
-  return `CREATE SCHEMA IF NOT EXISTS ${ns};
-CREATE TABLE IF NOT EXISTS ${ns}.scope_reviews(task_id text PRIMARY KEY,actor text NOT NULL,evidence text NOT NULL,tenant text NOT NULL,caller text NOT NULL,reviewed_at timestamptz NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS ${ns}.tasks (
+export const a2aPostgresSchemaSql = (namespace: A2aTables = "a2a") => {
+  const { at, create, own } = tablesOf(namespace);
+  return `${create}CREATE TABLE IF NOT EXISTS ${at}scope_reviews(task_id text PRIMARY KEY,actor text NOT NULL,evidence text NOT NULL,tenant text NOT NULL,caller text NOT NULL,reviewed_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS ${at}tasks (
   task_id text PRIMARY KEY,
   authorization_key text NOT NULL,
   context_id text NOT NULL,
@@ -35,10 +28,10 @@ CREATE TABLE IF NOT EXISTS ${ns}.tasks (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
-ALTER TABLE ${ns}.tasks ADD COLUMN IF NOT EXISTS labels jsonb NOT NULL DEFAULT '{}'::jsonb;
-CREATE INDEX IF NOT EXISTS a2a_tasks_owner_idx ON ${ns}.tasks (authorization_key, updated_at DESC);
-CREATE INDEX IF NOT EXISTS a2a_tasks_context_idx ON ${ns}.tasks (authorization_key, context_id);
-CREATE INDEX IF NOT EXISTS a2a_tasks_labels_idx ON ${ns}.tasks USING gin (labels);`;
+ALTER TABLE ${at}tasks ADD COLUMN IF NOT EXISTS labels jsonb NOT NULL DEFAULT '{}'::jsonb;
+CREATE INDEX IF NOT EXISTS ${own}a2a_tasks_owner_idx ON ${at}tasks (authorization_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS ${own}a2a_tasks_context_idx ON ${at}tasks (authorization_key, context_id);
+CREATE INDEX IF NOT EXISTS ${own}a2a_tasks_labels_idx ON ${at}tasks USING gin (labels);`;
 };
 
 type TaskRow = { data: A2aTask | string };
@@ -85,13 +78,13 @@ export const createPostgresA2aTaskStore = ({
   namespace = "a2a",
 }: {
   client: A2aSqlClient;
-  namespace?: string;
+  namespace?: A2aTables;
 }): A2aTaskStore & A2aTaskOperatorStore => {
-  const ns = namespaceOf(namespace);
+  const { at } = tablesOf(namespace);
   return {
     cancel: async (id, authorizationKey, now) => {
       const result = await client.query<TaskRow>(
-        `UPDATE ${ns}.tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
+        `UPDATE ${at}tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
  data = CASE WHEN state='TASK_STATE_SUBMITTED' THEN jsonb_set(data,'{status}',jsonb_build_object('state','TASK_STATE_CANCELED','timestamp',$3::text))
  ELSE jsonb_set(data,'{metadata}',jsonb_build_object('cancelRequestedAt',$3::text)||coalesce(data->'metadata','{}'::jsonb)) END, updated_at = $3::timestamptz
          WHERE task_id = $1 AND authorization_key = $2 AND state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') RETURNING data`,
@@ -101,7 +94,7 @@ export const createPostgresA2aTaskStore = ({
     },
     cancelForOperator: async (id, labels, now) => {
       const result = await client.query<OperatorTaskRow>(
-        `UPDATE ${ns}.tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
+        `UPDATE ${at}tasks SET state = CASE WHEN state='TASK_STATE_SUBMITTED' THEN 'TASK_STATE_CANCELED' ELSE state END,
  data = CASE WHEN state='TASK_STATE_SUBMITTED' THEN jsonb_set(data,'{status}',jsonb_build_object('state','TASK_STATE_CANCELED','timestamp',$3::text))
  ELSE jsonb_set(data,'{metadata}',jsonb_build_object('cancelRequestedAt',$3::text)||coalesce(data->'metadata','{}'::jsonb)) END, updated_at = $3::timestamptz
          WHERE task_id = $1 AND labels @> $2::jsonb AND state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') RETURNING labels, data`,
@@ -118,7 +111,7 @@ export const createPostgresA2aTaskStore = ({
       taskOf(
         (
           await client.query<TaskRow>(
-            `SELECT data FROM ${ns}.tasks WHERE task_id = $1 AND authorization_key = $2`,
+            `SELECT data FROM ${at}tasks WHERE task_id = $1 AND authorization_key = $2`,
             [id, authorizationKey],
           )
         ).rows[0],
@@ -146,11 +139,11 @@ export const createPostgresA2aTaskStore = ({
         AND ($4::timestamptz IS NULL OR updated_at >= $4::timestamptz)`;
       const [rows, count] = await Promise.all([
         client.query<TaskRow>(
-          `SELECT data FROM ${ns}.tasks WHERE ${where} ORDER BY updated_at DESC LIMIT $5 OFFSET $6`,
+          `SELECT data FROM ${at}tasks WHERE ${where} ORDER BY updated_at DESC LIMIT $5 OFFSET $6`,
           values,
         ),
         client.query<{ count: string | number }>(
-          `SELECT count(*)::text AS count FROM ${ns}.tasks WHERE ${where}`,
+          `SELECT count(*)::text AS count FROM ${at}tasks WHERE ${where}`,
           values.slice(0, 4),
         ),
       ]);
@@ -195,11 +188,11 @@ export const createPostgresA2aTaskStore = ({
         AND ($4::timestamptz IS NULL OR updated_at >= $4::timestamptz)`;
       const [rows, count] = await Promise.all([
         client.query<OperatorTaskRow>(
-          `SELECT labels, data FROM ${ns}.tasks WHERE ${where} ORDER BY updated_at DESC LIMIT $5 OFFSET $6`,
+          `SELECT labels, data FROM ${at}tasks WHERE ${where} ORDER BY updated_at DESC LIMIT $5 OFFSET $6`,
           values,
         ),
         client.query<{ count: string | number }>(
-          `SELECT count(*)::text AS count FROM ${ns}.tasks WHERE ${where}`,
+          `SELECT count(*)::text AS count FROM ${at}tasks WHERE ${where}`,
           values.slice(0, 4),
         ),
       ]);
@@ -224,13 +217,13 @@ export const createPostgresA2aTaskStore = ({
     },
     save: async (task, authorizationKey, labels) => {
       const result = await client.query<{ task_id: string }>(
-        `INSERT INTO ${ns}.tasks (task_id, authorization_key, context_id, state, data, labels) VALUES ($1,$2,$3,$4,$5::jsonb,COALESCE($6::jsonb, '{}'::jsonb))
-         ON CONFLICT (task_id) DO UPDATE SET context_id = EXCLUDED.context_id, state = EXCLUDED.state, data = EXCLUDED.data, labels = COALESCE($6::jsonb, ${ns}.tasks.labels), updated_at = now()
-         WHERE ${ns}.tasks.authorization_key = EXCLUDED.authorization_key
-           AND ${ns}.tasks.context_id=EXCLUDED.context_id
- AND ($6::jsonb IS NULL OR ${ns}.tasks.labels=EXCLUDED.labels)
- AND (${ns}.tasks.data#>>'{metadata,cancelRequestedAt}' IS NULL OR EXCLUDED.state IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR EXCLUDED.data#>>'{metadata,cancelRequestedAt}'=${ns}.tasks.data#>>'{metadata,cancelRequestedAt}')
- AND (${ns}.tasks.state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR ${ns}.tasks.data = EXCLUDED.data)
+        `INSERT INTO ${at}tasks (task_id, authorization_key, context_id, state, data, labels) VALUES ($1,$2,$3,$4,$5::jsonb,COALESCE($6::jsonb, '{}'::jsonb))
+         ON CONFLICT (task_id) DO UPDATE SET context_id = EXCLUDED.context_id, state = EXCLUDED.state, data = EXCLUDED.data, labels = COALESCE($6::jsonb, ${at}tasks.labels), updated_at = now()
+         WHERE ${at}tasks.authorization_key = EXCLUDED.authorization_key
+           AND ${at}tasks.context_id=EXCLUDED.context_id
+ AND ($6::jsonb IS NULL OR ${at}tasks.labels=EXCLUDED.labels)
+ AND (${at}tasks.data#>>'{metadata,cancelRequestedAt}' IS NULL OR EXCLUDED.state IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR EXCLUDED.data#>>'{metadata,cancelRequestedAt}'=${at}tasks.data#>>'{metadata,cancelRequestedAt}')
+ AND (${at}tasks.state NOT IN ('TASK_STATE_COMPLETED','TASK_STATE_CANCELED','TASK_STATE_FAILED','TASK_STATE_REJECTED') OR ${at}tasks.data = EXCLUDED.data)
          RETURNING task_id`,
         [
           task.id,
@@ -264,7 +257,7 @@ export async function migrateA2aTaskOwner(
   },
   namespace = "a2a",
 ) {
-  const ns = namespaceOf(namespace);
+  const { at } = tablesOf(namespace);
   if (
     !review.actor.trim() ||
     !review.evidence.trim() ||
@@ -283,8 +276,8 @@ export async function migrateA2aTaskOwner(
   const owner = a2aOwnerKey(review.scope, review.authorizationKey);
   const r = await client.query(
     `WITH moved AS (
- UPDATE ${ns}.tasks SET authorization_key=$2,labels=$3::jsonb WHERE task_id=$1 AND authorization_key=$4 AND data=$5::jsonb AND labels=$6::jsonb AND context_id=$7 AND state=$8 RETURNING task_id
- ) INSERT INTO ${ns}.scope_reviews(task_id,actor,evidence,tenant,caller) SELECT task_id,$9,$10,$11,$12 FROM moved RETURNING task_id`,
+ UPDATE ${at}tasks SET authorization_key=$2,labels=$3::jsonb WHERE task_id=$1 AND authorization_key=$4 AND data=$5::jsonb AND labels=$6::jsonb AND context_id=$7 AND state=$8 RETURNING task_id
+ ) INSERT INTO ${at}scope_reviews(task_id,actor,evidence,tenant,caller) SELECT task_id,$9,$10,$11,$12 FROM moved RETURNING task_id`,
     [
       review.task.id,
       owner,

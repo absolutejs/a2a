@@ -13,6 +13,7 @@ export {
   type A2aSqlResult,
 } from "./postgres";
 export { a2aDrizzleSchema, createDrizzleA2aTaskStore } from "./drizzle";
+export type { A2aTables } from "./tables";
 export { createA2aHandler, withAgencyExtension } from "./server";
 export { createMemoryA2aTaskStore } from "./store";
 export {

@@ -4,10 +4,12 @@ import {
   customType,
   index,
   pgSchema,
+  pgTable,
   text,
   timestamp,
   type PgAsyncDatabase,
 } from "drizzle-orm/pg-core";
+import { tablesOf, type A2aTables } from "./tables";
 import type {
   A2aOperatorTask,
   A2aTask,
@@ -33,11 +35,6 @@ const terminalStates: A2aTaskState[] = [
   "TASK_STATE_REJECTED",
 ];
 
-const namespaceOf = (namespace: string) => {
-  if (!/^[a-z_][a-z0-9_]*$/.test(namespace))
-    throw new Error("A2A namespace must be a simple identifier");
-  return namespace;
-};
 const pageOffset = (token?: string) => {
   if (token === undefined || token === "") return 0;
   try {
@@ -58,10 +55,11 @@ const visibleTask = (
       historyLength === 0 ? [] : visible.history?.slice(-historyLength);
   return visible;
 };
-export const a2aDrizzleSchema = (namespace = "a2a") => {
-  const schema = pgSchema(namespaceOf(namespace));
-  const tasks = schema.table(
-    "tasks",
+export const a2aDrizzleSchema = (namespace: A2aTables = "a2a") => {
+  const { own, schema } = tablesOf(namespace);
+  const table = (schema ? pgSchema(schema).table : pgTable) as typeof pgTable;
+  const tasks = table(
+    `${own}tasks`,
     {
       authorization_key: text().notNull(),
       context_id: text().notNull(),
@@ -77,15 +75,15 @@ export const a2aDrizzleSchema = (namespace = "a2a") => {
         .defaultNow(),
     },
     (table) => [
-      index("a2a_tasks_owner_idx").on(
+      index(`${own}a2a_tasks_owner_idx`).on(
         table.authorization_key,
         table.updated_at.desc(),
       ),
-      index("a2a_tasks_context_idx").on(
+      index(`${own}a2a_tasks_context_idx`).on(
         table.authorization_key,
         table.context_id,
       ),
-      index("a2a_tasks_labels_idx").using("gin", table.labels),
+      index(`${own}a2a_tasks_labels_idx`).using("gin", table.labels),
     ],
   );
   return { tasks };
@@ -93,7 +91,7 @@ export const a2aDrizzleSchema = (namespace = "a2a") => {
 
 export const createDrizzleA2aTaskStore = <DB extends AnyPgDatabase>(
   db: DB,
-  options: { namespace?: string } = {},
+  options: { namespace?: A2aTables } = {},
 ): A2aTaskStore & A2aTaskOperatorStore => {
   const { tasks } = a2aDrizzleSchema(options.namespace);
   const labelContains = (labels: A2aTaskLabels) =>
