@@ -180,3 +180,18 @@ Only submitted tasks cancel immediately. Claim work by persisting working status
 ## Migration to 0.6.0
 
 Use Agency 0.9 with a tenant-bound instance, operation authorization, trusted live policy revision and protected results. Review legacy pending actions offline and reissue approvals. Reuse a stable business key and exact inputs. Never automatically resubmit uncertain work. Supply agency.businessKey(operation, params, context) for validated caller scope on both send paths and cancellation.
+
+## Apps that may not create schemas
+
+On a shared database an app usually owns one schema and may not make more. Pass
+a prefix instead of a schema name, to the SQL and to every store:
+
+```ts
+const tables = { prefix: "a2a" };
+
+a2aPostgresSchemaSql(tables);
+// and `namespace: tables` when you create a store
+```
+
+The tables are then made in the connection's own schema, as `a2a_…`. A prefix
+is at most 16 lowercase letters, digits and underscores.
