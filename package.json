@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/a2a",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Production A2A Protocol 1.0 client and server with streaming, durable tasks, push configuration, and Agency enforcement.",
   "type": "module",
   "license": "BUSL-1.1",
@@ -14,7 +14,9 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1,
+    "doctorHostChecks": true
   },
   "exports": {
     ".": {
@@ -29,14 +31,16 @@
       "types": "./dist/manifest.d.ts",
       "import": "./dist/manifest.js"
     },
-    "./manifest.json": "./dist/manifest.json"
+    "./manifest.json": "./dist/manifest.json",
+    "./diagnostics": "./diagnostics.mjs"
   },
   "files": [
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "changelog.json",
-    "dist"
+    "dist",
+    "diagnostics.mjs"
   ],
   "scripts": {
     "format": "prettier --write \"./**/*.{ts,json,md}\"",
